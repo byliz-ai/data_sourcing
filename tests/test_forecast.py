@@ -12,7 +12,7 @@ import pytest
 import xarray as xr
 
 from agwise_data.api import bias_correct, forecast_to_dssat
-from agwise_data.forecast import bias_correct_cube, quantile_delta_map
+from agwise_data.forecast import bias_correct_cube, obs_on_hindcast_days, quantile_delta_map
 
 
 # --------------------------------------------------------------------------
@@ -120,6 +120,67 @@ def test_bias_correct_api_injection(config):
     assert info["nc"].name == "Seasonal_TMAX_i02_2021_BC.nc"
     assert info["nc"].exists()
     assert abs(float(info["data"].mean()) - 21.0) < 0.6
+
+
+def _rain_cubes():
+    """Wet Nov-Mar, dry rest of year; the model is unbiased within the season."""
+    rng = np.random.default_rng(3)
+    t_o = pd.date_range("2001-01-01", "2003-12-31", freq="D")
+    lat = np.array([-2.0, -1.9]); lon = np.array([30.0, 30.1])
+    wet = np.isin(t_o.month, [11, 12, 1, 2, 3])
+    mean = np.where(wet, 6.0, 0.3)[:, None, None]
+    obs = xr.DataArray(rng.gamma(2, 1, (t_o.size, 2, 2)) * mean / 2,
+                       coords={"time": t_o, "lat": lat, "lon": lon},
+                       dims=("time", "lat", "lon"), name="PRCP")
+    latc = np.array([-2.05, -1.85]); lonc = np.array([29.95, 30.15])
+    t_h = pd.DatetimeIndex(np.concatenate([
+        pd.date_range(f"{y}-11-01", f"{y + 1}-03-31", freq="D") for y in (2001, 2002)]))
+    hind = xr.DataArray(rng.gamma(2, 1, (4, t_h.size, 2, 2)) * 3.0,
+                        coords={"member": np.arange(4), "time": t_h,
+                                "lat": latc, "lon": lonc},
+                        dims=("member", "time", "lat", "lon"), name="PRCP")
+    t_f = pd.date_range("2021-11-01", "2022-03-31", freq="D")
+    fcst = xr.DataArray(rng.gamma(2, 1, (4, t_f.size, 2, 2)) * 3.0,
+                        coords={"member": np.arange(4), "time": t_f,
+                                "lat": latc, "lon": lonc},
+                        dims=("member", "time", "lat", "lon"), name="PRCP")
+    return obs, hind, fcst
+
+
+def test_obs_on_hindcast_days():
+    obs, hind, _ = _rain_cubes()
+    sub = obs_on_hindcast_days(obs, hind)
+    assert sub.sizes["time"] == np.unique(hind["time"].values).size
+    assert set(pd.DatetimeIndex(sub["time"].values).month) == {11, 12, 1, 2, 3}
+
+
+def test_bias_correct_cube_obs_window_season():
+    obs, hind, fcst = _rain_cubes()
+    cal = bias_correct_cube(obs, hind, fcst, "multiplicative")
+    sea = bias_correct_cube(obs, hind, fcst, "multiplicative", obs_window="season")
+    # observed wet-season mean is 6 mm/day: dry-season obs drag "calendar" down
+    assert abs(float(sea.mean()) - 6.0) < 0.5
+    assert float(cal.mean()) < 4.0
+    with pytest.raises(ValueError, match="obs_window"):
+        bias_correct_cube(obs, hind, fcst, "multiplicative", obs_window="year")
+
+
+def test_bias_correct_api_obs_window_season(config):
+    obs, hind, fcst = _rain_cubes()
+    kw = dict(init_month=11, forecast_year=2021, calib_years=[2001, 2002],
+              bbox=[30.0, -2.0, 30.1, -1.9], config=config)
+    inputs = dict(obs={"AGRO.PRCP": obs}, hind={"AGRO.PRCP": hind},
+                  fcst={"AGRO.PRCP": fcst})
+    cal = bias_correct(["PRCP"], **kw, **inputs)["AGRO.PRCP"]
+    sea = bias_correct(["PRCP"], obs_window="season", **kw, **inputs)["AGRO.PRCP"]
+    # separate products, so a season run never replaces the default one
+    assert cal["nc"].name == "Seasonal_PRCP_i11_2021_BC.nc"
+    assert sea["nc"].name == "Seasonal_PRCP_i11_2021_BC_season.nc"
+    assert float(sea["data"].mean()) > float(cal["data"].mean()) + 1.0
+    from agwise_data.api import _bc_product_reusable
+    assert _bc_product_reusable(sea["nc"], "multiplicative", [2001, 2002], None, "season")
+    assert not _bc_product_reusable(sea["nc"], "multiplicative", [2001, 2002], None)
+    assert _bc_product_reusable(cal["nc"], "multiplicative", [2001, 2002], None)
 
 
 def test_bias_correct_cube_chunked_matches_unchunked():
@@ -305,11 +366,172 @@ def test_forecast_to_dssat_infers_region_from_points(tmp_path, monkeypatch):
     assert len(res) == 2
 
 
+def test_forecast_to_dssat_members(tmp_path):
+    import pandas as pd
+    pts = pd.DataFrame({"lon": [30.02, 30.08], "lat": [-1.98, -1.92],
+                        "site": ["A", "B"]})
+    out = tmp_path / "FC_MEM"
+    res = forecast_to_dssat(
+        pts, init_month=2, forecast_year=2021, calib_years=[2001],
+        out_dir=out, ensemble="members", station_col="site",
+        corrected=_corrected_weather(), soil=_soil_frame(pts.index),
+    )
+    n_members = _corrected_weather()["AGRO.PRCP"]["data"].sizes["member"]
+
+    def rows(f):
+        return [ln.split() for ln in f.read_text().splitlines() if ln[:2].isdigit()]
+
+    for r in res:
+        mean = np.array(rows(r["wth"]), float)
+        files = sorted((out / "members").glob(f"m*/{r['dir'].name}/{r['wth'].name}"))
+        assert len(files) == n_members
+        mem = np.array([rows(f) for f in files], float)
+        assert mem.shape[1:] == mean.shape
+        assert (mem[:, :, 0] == mean[:, 0]).all()               # same dates
+        assert np.abs(mem[:, :, 1:].mean(0) - mean[:, 1:]).max() < 0.11  # mean of members
+        assert mem[:, :, 4].std(0).max() > 0                     # members differ
+    # station, coordinates, elevation as in the mean file (TAV/AMP differ)
+    hdr = lambda f: [ln for ln in f.read_text().splitlines() if ln.startswith("  ")][0].split()[:4]
+    assert hdr(files[0]) == hdr(res[-1]["wth"])
+
+
 def test_forecast_to_dssat_bad_ensemble(tmp_path):
     import pandas as pd
     pts = pd.DataFrame({"lon": [30.02], "lat": [-1.98]})
     with pytest.raises(ValueError, match="ensemble must be"):
         forecast_to_dssat(pts, init_month=2, forecast_year=2021,
-                          calib_years=[2001], ensemble="members",
+                          calib_years=[2001], ensemble="nope",
                           corrected=_corrected_weather(),
                           soil=_soil_frame(pts.index), out_dir=tmp_path / "x")
+
+
+# --------------------------------------------------------------------------
+# per-zone wet-day threshold before QDM
+# --------------------------------------------------------------------------
+def test_parse_wet_threshold_forms():
+    from agwise_data.wet_threshold import parse_wet_threshold, wet_threshold_hash
+
+    want = [("Central Region", 0.0), ("Southern Region", 2.0)]
+    assert parse_wet_threshold("Southern Region=2;Central Region=0") == want
+    assert parse_wet_threshold({"Southern Region": 2, "Central Region": 0}) == want
+    assert parse_wet_threshold([["Southern Region", 2], ["Central Region", 0]]) == want
+    assert parse_wet_threshold(pd.DataFrame({"z": ["Southern Region", "Central Region"],
+                                             "t": [2, 0]})) == want
+    assert parse_wet_threshold(1.5) == [("*", 1.5)]
+    assert parse_wet_threshold(None) is None
+    # same table in any order -> same hash; all-zero table is "no threshold"
+    assert wet_threshold_hash(parse_wet_threshold("Central Region=0;Southern Region=2")) == \
+        wet_threshold_hash(parse_wet_threshold("Southern Region=2;Central Region=0"))
+    assert wet_threshold_hash(parse_wet_threshold("A=0;B=0")) is None
+    with pytest.raises(ValueError, match="twice"):
+        parse_wet_threshold("A=1;a=2")
+    with pytest.raises(ValueError, match=">= 0"):
+        parse_wet_threshold("A=-1")
+    with pytest.raises(ValueError, match="zone=mm"):
+        parse_wet_threshold("A=1;B")
+
+
+def _two_zone_boundaries(monkeypatch):
+    """ADM1 'West' (lon < 30.05) and 'East' over the _rain_cubes obs grid."""
+    import geopandas as gpd
+    from shapely.geometry import box
+
+    from agwise_data import boundaries
+
+    gdf = gpd.GeoDataFrame({"shapeName": ["West", "East"]},
+                           geometry=[box(29.9, -2.1, 30.05, -1.8), box(30.05, -2.1, 30.2, -1.8)],
+                           crs="EPSG:4326")
+    monkeypatch.setattr(boundaries, "load_geometry", lambda config, country, level=0, admin_name=None: gdf)
+
+
+def test_threshold_field_by_zone(monkeypatch, config):
+    from agwise_data.wet_threshold import parse_wet_threshold, threshold_field
+
+    _two_zone_boundaries(monkeypatch)
+    obs, _, _ = _rain_cubes()
+    f = threshold_field(parse_wet_threshold("east=2"), obs, country="XXX", config=config)
+    assert f.shape == (2, 2)
+    assert (f[:, 0] == 0).all() and (f[:, 1] == 2).all()        # lon 30.0 West, 30.1 East
+    f2 = threshold_field(parse_wet_threshold("East=2;*=0.5"), obs, country="XXX", config=config)
+    assert (f2[:, 0] == 0.5).all()
+    assert threshold_field(parse_wet_threshold("East=0"), obs, country="XXX", config=config) is None
+    with pytest.raises(ValueError, match="not found"):
+        threshold_field(parse_wet_threshold("North=2"), obs, country="XXX", config=config)
+
+
+def test_threshold_field_cells_outside_zones(monkeypatch, config):
+    import geopandas as gpd
+    from shapely.geometry import box
+
+    from agwise_data import boundaries
+    from agwise_data.wet_threshold import parse_wet_threshold, threshold_field
+
+    gdf = gpd.GeoDataFrame({"shapeName": ["West"]}, geometry=[box(29.9, -2.1, 30.05, -1.8)], crs="EPSG:4326")
+    monkeypatch.setattr(boundaries, "load_geometry", lambda config, country, level=0, admin_name=None: gdf)
+    obs, _, _ = _rain_cubes()
+    f = threshold_field(parse_wet_threshold("West=3;*=1"), obs, country="XXX", config=config)
+    assert (f[:, 0] == 3).all() and (f[:, 1] == 1).all()        # east cells lie outside every zone
+
+
+def _same_grid_rain(obs_dry=0.3):
+    """Obs with a dry-day share; drizzly forecast/hindcast on the same grid (no regrid change)."""
+    rng = np.random.default_rng(5)
+    lat = np.array([-2.0, -1.9]); lon = np.array([30.0, 30.1])
+    t_h = pd.DatetimeIndex(np.concatenate([
+        pd.date_range(f"{y}-11-01", f"{y + 1}-03-31", freq="D") for y in (2001, 2002)]))
+    o = rng.gamma(2, 1, (t_h.size, 2, 2)) * 3.0
+    o[rng.random(o.shape) < obs_dry] = 0.0
+    obs = xr.DataArray(o, coords={"time": t_h, "lat": lat, "lon": lon}, dims=("time", "lat", "lon"))
+    mk = lambda t: xr.DataArray(rng.gamma(2, 1, (4, t.size, 2, 2)) * 3.0 + 0.2,
+                                coords={"member": np.arange(4), "time": t, "lat": lat, "lon": lon},
+                                dims=("member", "time", "lat", "lon"))
+    return obs, mk(t_h), mk(pd.date_range("2021-11-01", "2022-03-31", freq="D"))
+
+
+def test_bias_correct_cube_wet_threshold_zeroes_below_t():
+    obs, hind, fcst = _same_grid_rain(obs_dry=0.3)
+    base = bias_correct_cube(obs, hind, fcst, "multiplicative")
+    assert np.array_equal(base.values, bias_correct_cube(obs, hind, fcst, "multiplicative",
+                                                         wet_threshold=None).values, equal_nan=True)
+    field = np.array([[0.0, 1.5], [0.0, 1.5]])                    # threshold in the east only
+    thr = bias_correct_cube(obs, hind, fcst, "multiplicative", wet_threshold=field)
+    assert np.array_equal(thr.isel(lon=0).values, base.isel(lon=0).values)   # west untouched
+    # forecast days below t become dry: their quantile lies inside the observed dry share
+    below = fcst.isel(lon=1).values < 1.5
+    assert below.mean() > 0.05 and (thr.isel(lon=1).values[below] < 1.0).all()
+    with pytest.raises(NotImplementedError):
+        bias_correct_cube(obs, hind, fcst, "multiplicative", window_days=20, wet_threshold=field)
+
+
+def test_bias_correct_cube_wet_threshold_too_high_rewets():
+    """Known limit (no keep-dry yet): when the threshold zeroes a larger share of
+    days than the observed dry share, the zero block's quantile maps to observed
+    rain and those days come back wet - the fitting pipeline must flag this."""
+    obs, hind, fcst = _same_grid_rain(obs_dry=0.05)
+    field = np.full((2, 2), 4.0)                                  # zeroes ~40% of days
+    thr = bias_correct_cube(obs, hind, fcst, "multiplicative", wet_threshold=field)
+    base = bias_correct_cube(obs, hind, fcst, "multiplicative")
+    assert float((thr < 1.0).mean()) < float((base < 1.0).mean()) + 0.02
+
+
+def test_bias_correct_api_wet_threshold_product(monkeypatch, config):
+    _two_zone_boundaries(monkeypatch)
+    obs, hind, fcst = _rain_cubes()
+    kw = dict(init_month=11, forecast_year=2021, calib_years=[2001, 2002],
+              bbox=[30.0, -2.0, 30.1, -1.9], obs_window="season", config=config)
+    inputs = dict(obs={"AGRO.PRCP": obs}, hind={"AGRO.PRCP": hind}, fcst={"AGRO.PRCP": fcst})
+    plain = bias_correct(["PRCP"], **kw, **inputs)["AGRO.PRCP"]
+    wt = bias_correct(["PRCP"], wet_threshold="East=4", wet_threshold_country="XXX",
+                      **kw, **inputs)["AGRO.PRCP"]
+    assert plain["nc"].name == "Seasonal_PRCP_i11_2021_BC_season.nc"
+    assert wt["nc"].name.startswith("Seasonal_PRCP_i11_2021_BC_season_wt")
+    from agwise_data.api import _bc_product_reusable
+    from agwise_data.wet_threshold import parse_wet_threshold, wet_threshold_json
+    js = wet_threshold_json(parse_wet_threshold("East=4"))
+    assert _bc_product_reusable(wt["nc"], "multiplicative", [2001, 2002], None, "season", js)
+    assert not _bc_product_reusable(wt["nc"], "multiplicative", [2001, 2002], None, "season")
+    assert not _bc_product_reusable(plain["nc"], "multiplicative", [2001, 2002], None, "season", js)
+    # an all-zero table is the plain product
+    zero = bias_correct(["PRCP"], wet_threshold="East=0", wet_threshold_country="XXX",
+                        **kw, **inputs)["AGRO.PRCP"]
+    assert zero["nc"].name == plain["nc"].name

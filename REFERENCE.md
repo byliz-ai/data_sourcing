@@ -706,6 +706,9 @@ tagged = tag_admin("trials.csv", country="Rwanda", admin_level=2)
 | `admin_name` | str | No | `None` | Name of the admin unit to clip to (needs `admin_level` ≥ 1). Values: e.g. `"Nakuru"`. |
 | `geometry` | str \| GeoDataFrame \| geometry | No | `None` | **Your own uploaded area** to clip to — a file path (shapefile/GeoJSON/…), a `GeoDataFrame`, a shapely geometry, or a GeoJSON mapping. Takes priority over `country`/`bbox`; reprojected to EPSG:4326 automatically. |
 | `window_days` | int | No | `None` | Restrict QDM calibration to ±this many days-of-year of each step; `None` pools the whole season. |
+| `obs_window` | str | No | `"calendar"` | Observations to calibrate on: `"calendar"` = whole calendar years; `"season"` = only the hindcast's own days (plus the year after the last calibration year for seasons crossing the year end). Written as `..._BC_season`. CLI `--obs-window`. |
+| `wet_threshold` | table | No | `None` | PRCP wet-day threshold before QDM, per zone: `"Zone A=0;Zone B=2"`, `{zone: mm}`, a 2-column table, or one number. Unlisted zones get 0 (or the `*` row). Written as `..._wt<hash>`. CLI `--wet-threshold`. |
+| `wet_threshold_admin_level` | int | No | `1` | Admin level of the threshold zones. CLI `--wet-threshold-admin-level`. |
 | `obs` | dict | No | `None` | Advanced/testing: supply the observation cubes directly to skip fetching. |
 | `hind` | dict | No | `None` | Advanced/testing: supply the hindcast cubes directly to skip fetching. |
 | `fcst` | dict | No | `None` | Advanced/testing: supply the forecast cubes directly to skip fetching. |
@@ -734,8 +737,11 @@ bias_correct(["PRCP", "TMAX"], init_month=2, forecast_year=2024,
 | `forecast_year` | int | Yes | — | The year whose forecast is written. |
 | `calib_years` | list[int] | Yes | — | Hindcast/observation years used to learn the bias. Values: e.g. `range(1993, 2017)`. |
 | `out_dir` | str \| Path | No | `None` → `./DSSAT` | Directory for the output files (see the **Default** column for where it lands when omitted). |
-| `ensemble` | str | No | `'mean'` | Reduce the corrected forecast ensemble before writing. Values: `"mean"` (default), `"median"`. |
+| `ensemble` | str | No | `'mean'` | Reduce the corrected forecast ensemble before writing. Values: `"mean"` (default), `"median"`, `"members"` (mean files plus one WTH per member at `members/m<NN>/EXTE<n>/WHTE<n>.WTH`, same sites, soil and elevation). |
 | `window_days` | int | No | `None` | Restrict QDM calibration to ±this many days-of-year of each step; `None` pools the whole season. |
+| `obs_window` | str | No | `"calendar"` | Observations to calibrate on: `"calendar"` = whole calendar years; `"season"` = only the hindcast's own days (plus the year after the last calibration year for seasons crossing the year end). Written as `..._BC_season`. CLI `--obs-window`. |
+| `wet_threshold` | table | No | `None` | PRCP wet-day threshold before QDM, per zone: `"Zone A=0;Zone B=2"`, `{zone: mm}`, a 2-column table, or one number. Unlisted zones get 0 (or the `*` row). Written as `..._wt<hash>`. CLI `--wet-threshold`. |
+| `wet_threshold_admin_level` | int | No | `1` | Admin level of the threshold zones. CLI `--wet-threshold-admin-level`. |
 | `country` | str | No | `None` | Region by country **name or ISO3 code**. Use this *or* `bbox`. Values: e.g. `"Rwanda"`, `"RWA"`. |
 | `bbox` | list[float] | No | `None` | Region as a bounding box `[west, south, east, north]` in degrees. Use this *or* `country`. |
 | `admin_level` | int | No | `0` | How deep to clip when `country` is set: country / first / second admin level. Values: `0`, `1`, `2`. |

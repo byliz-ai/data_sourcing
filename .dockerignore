@@ -1,0 +1,8 @@
+.git
+docs
+examples
+tests
+scripts
+**/__pycache__
+**/.ipynb_checkpoints
+*.env
