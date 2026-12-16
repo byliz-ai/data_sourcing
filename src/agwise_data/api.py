@@ -2731,7 +2731,8 @@ def to_dssat(
             calcareous=calcareous, report=record, declaration=decl_sol,
         )
         written.append({"point": idx, "dir": d, "wth": wth, "sol": sol,
-                        "qc": record})
+                        "qc": record, "station": name,
+                        "elev": _point_elev(elev, idx), "wth_declaration": decl_wth})
     _cm_finish(
         run.get("function", "to_dssat"), out_dir, written, df, lon_col,
         lat_col, variables, {**params, **run.get("parameters", {})},
@@ -3010,6 +3011,10 @@ def bias_correct(
     admin_name: Optional[str] = None,
     geometry=None,
     window_days: Optional[int] = None,
+    obs_window: str = "calendar",
+    wet_threshold=None,
+    wet_threshold_admin_level: int = 1,
+    wet_threshold_country: Optional[str] = None,
     obs: Optional[dict] = None,
     hind: Optional[dict] = None,
     fcst: Optional[dict] = None,
@@ -3033,13 +3038,28 @@ def bias_correct(
     for hindcast + forecast) unless ``obs``/``hind``/``fcst`` dicts (keyed by
     canonical variable) are supplied — the latter is how it is tested offline.
     ``window_days`` restricts QDM calibration to +/- that many days-of-year of
-    each step (``None`` pools the whole season).
+    each step (``None`` pools the whole season). ``obs_window="season"``
+    calibrates on observations from the hindcast's own days only (the default
+    ``"calendar"`` uses whole calendar years); its product is written as
+    ``..._BC_season`` so it never replaces a default product.
+    ``wet_threshold`` (PRCP only) is a two-column zone/threshold table (see
+    :mod:`agwise_data.wet_threshold`): rain below each zone's threshold is set
+    to 0 in hindcast and forecast before QDM, to restore dry spells. Zones are
+    ADM``wet_threshold_admin_level`` units of ``wet_threshold_country``
+    (default ``country``); the product gets a ``_wt<hash>`` suffix.
     """
+    from . import wet_threshold as _wt
     from . import forecast as _fc
 
     config = config or Config.load()
     variables = _as_variables(variables)
     calib_years = _as_years(calib_years)
+    if obs_window not in ("calendar", "season"):
+        raise ValueError("obs_window must be 'calendar' or 'season'")
+    wt_table = _wt.parse_wet_threshold(wet_threshold)
+    wt_json, wt_hash = _wt.wet_threshold_json(wt_table), _wt.wet_threshold_hash(wt_table)
+    # A season crossing the year end needs the year after the last calib year
+    obs_years = calib_years + [calib_years[-1] + 1] if obs_window == "season" else calib_years
     formats = [out_format] if isinstance(out_format, str) else list(out_format)
     for f in formats:
         if f not in ("nc",):
@@ -3062,6 +3082,11 @@ def bias_correct(
             )
         kind = _fc.DEFAULT_KIND[short]
         stem = f"Seasonal_{short}_i{init_month:02d}_{forecast_year}_BC"
+        if obs_window == "season":
+            stem += "_season"
+        var_wt = wt_json if short == "PRCP" else None
+        if var_wt is not None:
+            stem += f"_wt{wt_hash}"
         nc_path = out_root / f"{stem}.nc"
 
         # Reuse an existing BC product instead of re-fetching + re-running QDM
@@ -3071,7 +3096,8 @@ def bias_correct(
         # doesn't encode calib_years/window_days).
         supplied = any((d or {}).get(var) is not None for d in (obs, hind, fcst))
         if (not overwrite and not supplied and nc_path.exists()
-                and _bc_product_reusable(nc_path, kind, calib_years, window_days)):
+                and _bc_product_reusable(nc_path, kind, calib_years, window_days,
+                                         obs_window, var_wt)):
             logger.info("Product cache hit: %s", nc_path)
             results[var] = {"short": short, "kind": kind, "nc": nc_path,
                             "data": _open_product_da(nc_path)}
@@ -3079,7 +3105,7 @@ def bias_correct(
 
         obs_da = (obs or {}).get(var)
         if obs_da is None:
-            obs_da = get_climate(var, calib_years, freq="daily", source=source,
+            obs_da = get_climate(var, obs_years, freq="daily", source=source,
                                  **region)[var]["data"]
         hind_da = (hind or {}).get(var)
         if hind_da is None:
@@ -3092,8 +3118,14 @@ def bias_correct(
                                    ensemble="members", source=source,
                                    **region)[var]["data"]
 
+        field = None
+        if var_wt is not None:
+            field = _wt.threshold_field(
+                wt_table, obs_da, country=wet_threshold_country or country,
+                admin_level=wet_threshold_admin_level, config=config)
         corrected = _fc.bias_correct_cube(obs_da, hind_da, fcst_da, kind,
-                                          window_days).load()
+                                          window_days, obs_window,
+                                          wet_threshold=field).load()
         corrected.name = corrected.name or short
         # A fetched-inputs recompute also refreshes a stale product (one whose
         # manifest no longer matches); supplied-inputs runs keep the old
@@ -3110,6 +3142,9 @@ def bias_correct(
                 "init_month": init_month, "forecast_year": forecast_year,
                 "calib_years": [calib_years[0], calib_years[-1]],
                 "window_days": window_days,
+                "obs_window": obs_window,
+                "wet_threshold": var_wt,
+                "wet_threshold_admin_level": wet_threshold_admin_level if var_wt else None,
                 "time_label": "window_start",
             })
             # Hand back the product reopened lazily and drop the dense cube:
@@ -3123,7 +3158,8 @@ def bias_correct(
     return results
 
 
-def _bc_product_reusable(nc_path, kind, calib_years, window_days) -> bool:
+def _bc_product_reusable(nc_path, kind, calib_years, window_days,
+                         obs_window="calendar", wet_threshold=None) -> bool:
     """Whether an existing ``*_BC`` product was built with these parameters.
 
     Reads the provenance sidecar (``<file>.meta.json``); a missing/unreadable
@@ -3145,6 +3181,8 @@ def _bc_product_reusable(nc_path, kind, calib_years, window_days) -> bool:
         meta.get("method") == f"qdm-{kind}"
         and meta.get("calib_years") == [calib_years[0], calib_years[-1]]
         and meta.get("window_days") == window_days
+        and meta.get("obs_window", "calendar") == obs_window
+        and meta.get("wet_threshold") == wet_threshold
         and meta.get("time_label") == "window_start"
     )
 
@@ -3160,6 +3198,9 @@ def forecast_to_dssat(
     out_dir=None,
     ensemble: str = "mean",
     window_days: Optional[int] = None,
+    obs_window: str = "calendar",
+    wet_threshold=None,
+    wet_threshold_admin_level: int = 1,
     country: Optional[str] = None,
     bbox: Optional[Sequence[float]] = None,
     admin_level: int = 0,
@@ -3191,11 +3232,16 @@ def forecast_to_dssat(
     ``admin_*``/``geometry``); if none is given it is inferred from the points
     (like :func:`to_dssat`). ``phosphorus``/``calcareous`` behave exactly as
     in :func:`to_dssat` (iSDA extractable P -> the ``.SOL`` ``SLPX`` block).
+    ``ensemble="members"`` writes the ensemble-mean files as above plus one
+    weather file per member at ``members/m<NN>/EXTE<n>/WHTE<n>.WTH`` (same
+    site numbering, soil and elevation as the mean files).
+    ``wet_threshold``/``wet_threshold_admin_level`` go to :func:`bias_correct`;
+    the zones' country is ``country``, else ``country_name`` (ISO3).
     Returns the :func:`to_dssat` manifest.
     """
     config = config or Config.load()
-    if ensemble not in ("mean", "median"):
-        raise ValueError("ensemble must be 'mean' or 'median'")
+    if ensemble not in ("mean", "median", "members"):
+        raise ValueError("ensemble must be 'mean', 'median' or 'members'")
     corrected_given = corrected is not None
     df, lon_col, lat_col = _read_points(points, lon_col, lat_col)
     lons = df[lon_col].to_numpy(dtype=float)
@@ -3211,10 +3257,14 @@ def forecast_to_dssat(
             _FORECAST_WEATHER_VARS, init_month, forecast_year, calib_years,
             country=country, bbox=bbox, admin_level=admin_level,
             admin_name=admin_name, geometry=geometry, window_days=window_days,
+            obs_window=obs_window, wet_threshold=wet_threshold,
+            wet_threshold_admin_level=wet_threshold_admin_level,
+            wet_threshold_country=country or (country_name if country_name not in (None, "-99") else None),
             source=weather_source, config=config,
         )
 
     frames = []
+    member_cubes = {}
     prov: Dict[str, dict] = {}
     for var, info in corrected.items():
         cube = info["data"] if isinstance(info, dict) else info
@@ -3225,7 +3275,9 @@ def forecast_to_dssat(
             pass
         short = cube.name or short_name(var)
         if "member" in cube.dims:
-            cube = cube.mean("member") if ensemble == "mean" else cube.median("member")
+            if ensemble == "members":
+                member_cubes[short] = cube
+            cube = cube.median("member") if ensemble == "median" else cube.mean("member")
         series = _point_series(cube, lons, lats).load()  # (time, point)
         long = series.to_pandas()
         long.columns = df.index
@@ -3241,18 +3293,72 @@ def forecast_to_dssat(
         "parameters": _cm_parameters(
             init_month=init_month, forecast_year=forecast_year,
             calib_years=[int(y) for y in calib_years], ensemble=ensemble,
-            window_days=window_days,
+            window_days=window_days, obs_window=obs_window,
+            wet_threshold=_wet_threshold_json(wet_threshold),
             corrected="<supplied>" if corrected_given else None,
         ),
         "transforms": ["bias_correction"],
     }
 
-    return to_dssat(
+    written = to_dssat(
         df, out_dir=out_dir, weather=weather, soil=soil, soil_source=soil_source,
         lon_col=lon_col, lat_col=lat_col, id_col=id_col, station_col=station_col,
         country=country_name, phosphorus=phosphorus, calcareous=calcareous,
         config=config,
     )
+    if ensemble == "members":
+        if not member_cubes:
+            raise ValueError("ensemble='members' needs corrected cubes with a member dim")
+        _write_member_wth(written, member_cubes, df, lons, lats, lat_col, lon_col)
+    return written
+
+
+def _wet_threshold_json(value):
+    from . import wet_threshold as _wt
+
+    return _wt.wet_threshold_json(_wt.parse_wet_threshold(value))
+
+
+def _write_member_wth(written, member_cubes, df, lons, lats, lat_col, lon_col):
+    """One WTH per ensemble member next to the mean files (``members/m<NN>/``).
+
+    Reuses each mean file's site folder name, station, elevation and header,
+    so a member tree can replace the mean WTH files one for one.
+    """
+    from .writers import dssat as dssat_w
+
+    ilon = xr.DataArray(lons, dims="point")
+    ilat = xr.DataArray(lats, dims="point")
+    series = {
+        short: cube.sel(lon=ilon, lat=ilat, method="nearest")
+        .transpose("member", "time", "point").load()
+        for short, cube in member_cubes.items()
+    }
+    first = next(iter(series.values()))
+    members = [int(m) for m in first["member"].values]
+    times = pd.DatetimeIndex(first["time"].values)
+    pos = {idx: i for i, idx in enumerate(df.index)}
+    n_written = 0
+    for rec in progress.track(written, total=len(written), desc="Writing member weather"):
+        p = pos[rec["point"]]
+        prow = df.loc[rec["point"]]
+        d = Path(rec["dir"])
+        for k, m in enumerate(members):
+            daily = pd.DataFrame({"DATE": times})
+            for short, da in series.items():
+                daily[short] = da.values[k, :, p]
+            try:
+                dssat_w.write_wth(
+                    daily, lat=float(prow[lat_col]), lon=float(prow[lon_col]),
+                    path=d.parent / "members" / f"m{m:02d}" / d.name / Path(rec["wth"]).name,
+                    station=rec["station"], elev=rec["elev"],
+                    declaration=[*rec["wth_declaration"], f"! ensemble member {m}"],
+                )
+                n_written += 1
+            except ValueError as exc:
+                logger.warning("Point %s member %s: %s; skipped", rec["point"], m, exc)
+    logger.info("Member weather: %d files (%d members x %d sites)",
+                n_written, len(members), len(written))
 
 
 # ---------------------------------------------------------------------------

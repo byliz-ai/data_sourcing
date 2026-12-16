@@ -392,7 +392,8 @@ ad_get_season <- function(vars, planting_date = NULL, harvest_date = NULL,
 ad_bias_correct <- function(vars, init_month, forecast_year, calib_years,
                             country = NULL, bbox = NULL, admin_level = 0,
                             admin_name = NULL, aoi = NULL, window_days = NULL,
-                            source = NULL, overwrite = FALSE) {
+                            obs_window = NULL, source = NULL, overwrite = FALSE,
+                            wet_threshold = NULL, wet_threshold_admin_level = 1) {
   args <- c("bias-correct",
             "--vars", paste(vars, collapse = ","),
             "--init-month", as.character(init_month),
@@ -404,6 +405,10 @@ ad_bias_correct <- function(vars, init_month, forecast_year, calib_years,
   if (!is.null(admin_name))  args <- c(args, "--admin-name", admin_name)
   if (!is.null(aoi))         args <- c(args, "--aoi", aoi)
   if (!is.null(window_days)) args <- c(args, "--window-days", as.character(window_days))
+  if (!is.null(obs_window))  args <- c(args, "--obs-window", obs_window)
+  wt <- ad_wet_threshold_arg(wet_threshold)
+  if (!is.null(wt))          args <- c(args, "--wet-threshold", wt,
+                                       "--wet-threshold-admin-level", as.character(wet_threshold_admin_level))
   if (!is.null(source))      args <- c(args, "--source", source)
   if (overwrite)             args <- c(args, "--overwrite")
 
@@ -413,6 +418,25 @@ ad_bias_correct <- function(vars, init_month, forecast_year, calib_years,
   paths
 }
 
+#' Wet-day threshold table -> the CLI's "Zone A=0;Zone B=2" string.
+#'
+#' Accepts a named numeric vector (c("Southern Region" = 2)), a two-column
+#' data frame (zone, threshold), a character vector of "zone=mm" items, or a
+#' single number (the same threshold everywhere). NULL means no threshold.
+ad_wet_threshold_arg <- function(wet_threshold) {
+  if (is.null(wet_threshold)) return(NULL)
+  if (is.data.frame(wet_threshold)) {
+    if (ncol(wet_threshold) != 2) stop("wet_threshold data frame needs two columns: zone, threshold")
+    return(paste0(wet_threshold[[1]], "=", wet_threshold[[2]], collapse = ";"))
+  }
+  if (is.character(wet_threshold)) return(paste(wet_threshold, collapse = ";"))
+  if (is.numeric(wet_threshold) && is.null(names(wet_threshold))) {
+    if (length(wet_threshold) != 1) stop("an unnamed wet_threshold must be one number")
+    return(as.character(wet_threshold))
+  }
+  paste0(names(wet_threshold), "=", unname(wet_threshold), collapse = ";")
+}
+
 #' Bias-corrected seasonal forecast -> DSSAT weather+soil files at points.
 #'
 #' Scope-map #3b: QDM-corrects the SEAS5 forecast (bias_correct), samples it at
@@ -420,7 +444,9 @@ ad_bias_correct <- function(vars, init_month, forecast_year, calib_years,
 #' + SOIL.SOL via the DSSAT writer. Returns a data.frame of the files written.
 ad_forecast_to_dssat <- function(points, init_month, forecast_year, calib_years,
                                  out_dir = NULL, ensemble = "mean",
-                                 window_days = NULL, country = NULL, bbox = NULL,
+                                 window_days = NULL, obs_window = NULL,
+                                 wet_threshold = NULL, wet_threshold_admin_level = 1,
+                                 country = NULL, bbox = NULL,
                                  admin_level = 0, admin_name = NULL, aoi = NULL,
                                  lon_col = NULL, lat_col = NULL, id_col = NULL,
                                  station_col = NULL, country_name = NULL,
@@ -438,6 +464,10 @@ ad_forecast_to_dssat <- function(points, init_month, forecast_year, calib_years,
             "--ensemble", ensemble)
   if (!is.null(out_dir))        args <- c(args, "--out-dir", out_dir)
   if (!is.null(window_days))    args <- c(args, "--window-days", as.character(window_days))
+  if (!is.null(obs_window))     args <- c(args, "--obs-window", obs_window)
+  wt <- ad_wet_threshold_arg(wet_threshold)
+  if (!is.null(wt))             args <- c(args, "--wet-threshold", wt,
+                                          "--wet-threshold-admin-level", as.character(wet_threshold_admin_level))
   if (!is.null(country))        args <- c(args, "--country", country)
   if (!is.null(bbox))           args <- c(args, "--bbox", paste(bbox, collapse = ","))
   if (admin_level > 0)          args <- c(args, "--admin-level", admin_level)

@@ -5,6 +5,31 @@ All notable changes to `agwise-data`. Versions follow the `version` field in
 
 ---
 
+## Unreleased — Season-only calibration option for bias correction
+
+- **Per-zone wet-day threshold** in `bias_correct` and `forecast_to_dssat`
+  (`wet_threshold=`, CLI `--wet-threshold "Zone A=0;Zone B=2"`, R
+  `wet_threshold=` as a named vector or two-column data frame). PRCP below a
+  zone's threshold is set to 0 in hindcast and forecast before QDM, so the
+  corrected members get longer dry spells. Zones are ADM1 units by default
+  (`wet_threshold_admin_level`); unlisted zones get 0 unless a `*` row sets a
+  default. Products get a `_wt<hash>` suffix and the manifest records the
+  table. Default unchanged (no threshold). Known limit: if a threshold zeroes
+  more days than the observed dry share, QDM maps the zero block to observed
+  rain and those days come back wet; fit thresholds against observations.
+- **`obs_window="season"`** in `bias_correct` and `forecast_to_dssat` (CLI
+  `--obs-window`, R `obs_window=`): QDM calibrates on observations from the
+  hindcast's own days instead of whole calendar years. Whole years mix in
+  dry-season days, which pulled rainy-season PRCP forecasts low (Malawi,
+  October init: Nov–Mar mean 550 mm vs 925 mm observed; 847 mm with this
+  option). Default unchanged (`"calendar"`). Its products are named
+  `..._BC_season` and the manifest records `obs_window`.
+- **`forecast_to_dssat(ensemble="members")`** (CLI `--ensemble members`):
+  writes the usual ensemble-mean files plus one weather file per member at
+  `members/m<NN>/EXTE<n>/WHTE<n>.WTH`, reusing the mean files' site
+  numbering, station, elevation and soil, so a crop model can be run once per
+  member.
+
 ## 0.37.0 — Provenance: run manifests, checksums, recipes, methods text
 
 Phase 2 of [docs/prismpy_comparison.md](docs/prismpy_comparison.md). Full

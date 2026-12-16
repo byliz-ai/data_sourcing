@@ -295,7 +295,7 @@ def _written_files(records: Sequence[Mapping], out_dir: Path) -> List[Path]:
 
     for rec in records:
         for key, val in rec.items():
-            if key not in ("dir", "qc", "point"):
+            if key not in ("dir", "qc", "point", "station", "elev", "wth_declaration"):
                 add(val)
     root = out_dir.resolve()
     return sorted(files, key=lambda p: p.relative_to(root).as_posix()

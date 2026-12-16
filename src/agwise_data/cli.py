@@ -74,6 +74,15 @@ def _add_region_args(p: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_wet_threshold_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--wet-threshold", dest="wet_threshold", default=None,
+                   help="PRCP wet-day threshold before QDM, as 'Zone A=0;Zone B=2' "
+                        "(zone name = mm/day; '*' sets the default for unlisted zones, "
+                        "else 0) or one number for everywhere")
+    p.add_argument("--wet-threshold-admin-level", dest="wet_threshold_admin_level",
+                   type=int, default=1, help="Admin level of the threshold zones (default 1)")
+
+
 def _add_qc_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--qc", choices=["warn", "strict", "off"], default="warn",
@@ -632,6 +641,9 @@ def cmd_bias_correct(args) -> dict:
         admin_name=args.admin_name,
         geometry=args.aoi,
         window_days=args.window_days,
+        obs_window=args.obs_window,
+        wet_threshold=args.wet_threshold,
+        wet_threshold_admin_level=args.wet_threshold_admin_level,
         source=args.source,
         out_dir=Path(args.out_dir) if args.out_dir else None,
         overwrite=args.overwrite,
@@ -658,6 +670,9 @@ def cmd_forecast_to_dssat(args) -> dict:
         out_dir=Path(args.out_dir) if args.out_dir else None,
         ensemble=args.ensemble,
         window_days=args.window_days,
+        obs_window=args.obs_window,
+        wet_threshold=args.wet_threshold,
+        wet_threshold_admin_level=args.wet_threshold_admin_level,
         country=args.country,
         bbox=bbox,
         admin_level=args.admin_level,
@@ -1065,6 +1080,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_region_args(p_bc)
     p_bc.add_argument("--window-days", dest="window_days", type=int, default=None,
                       help="DOY half-window for calibration (default: whole season)")
+    p_bc.add_argument("--obs-window", dest="obs_window", choices=["calendar", "season"],
+                      default="calendar",
+                      help="Observations to calibrate on: whole calendar years (default) "
+                           "or the hindcast season's days only")
+    _add_wet_threshold_args(p_bc)
     p_bc.add_argument("--source", help="Override the seasonal source (default seas5)")
     p_bc.add_argument("--out-dir", dest="out_dir")
     p_bc.add_argument("--overwrite", action="store_true")
@@ -1081,9 +1101,13 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Hindcast calibration years, e.g. 1993:2016")
     _add_region_args(p_f2d)
     p_f2d.add_argument("--out-dir", dest="out_dir", help="Output root (default ./DSSAT)")
-    p_f2d.add_argument("--ensemble", choices=["mean", "median"], default="mean",
-                       help="Reduce the forecast ensemble to one weather series")
+    p_f2d.add_argument("--ensemble", choices=["mean", "median", "members"], default="mean",
+                       help="Reduce the forecast ensemble to one weather series; "
+                            "'members' also writes one weather file per member")
     p_f2d.add_argument("--window-days", dest="window_days", type=int, default=None)
+    p_f2d.add_argument("--obs-window", dest="obs_window", choices=["calendar", "season"],
+                       default="calendar")
+    _add_wet_threshold_args(p_f2d)
     p_f2d.add_argument("--lon-col", dest="lon_col")
     p_f2d.add_argument("--lat-col", dest="lat_col")
     p_f2d.add_argument("--id-col", dest="id_col")

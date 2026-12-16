@@ -33,6 +33,8 @@ import numpy as np
 import xarray as xr
 from scipy.stats import rankdata
 
+from .wet_threshold import apply_threshold
+
 from . import progress
 
 # scaling.type per variable short-name (from 03_bias_correction_forecast_multiVar.R)
@@ -173,7 +175,7 @@ def _batched_quantile_lookup(sorted_dist, tau):
     return lo + frac * (hi - lo)
 
 
-def _bias_correct_cube_vectorized(obs, hind, fcst, kind, chunk_rows=30):
+def _bias_correct_cube_vectorized(obs, hind, fcst, kind, chunk_rows=30, wet_threshold=None):
     """Vectorized, row-chunked replacement for the per-pixel QDM loop.
 
     Only handles the whole-season case (no day-of-year windowing) -- the
@@ -216,6 +218,12 @@ def _bias_correct_cube_vectorized(obs, hind, fcst, kind, chunk_rows=30):
         hind_flat = hind_v.reshape(Kh, row1 - row0, W).copy()
         fcst_flat = fcst_v.reshape(Kf, row1 - row0, W).copy()
         del hind_v, fcst_v
+        # Per-zone wet-day threshold (wet_threshold.py): rain below t -> 0 in
+        # both samples before ranking, so QDM maps only the remaining wet days
+        if wet_threshold is not None:
+            t = np.asarray(wet_threshold, dtype="float64")[row0:row1]
+            apply_threshold(hind_flat, t)
+            apply_threshold(fcst_flat, t)
 
         # tau = each forecast value's own quantile within the forecast
         # distribution at that pixel (matches _cdf_positions(v, v) above).
@@ -260,7 +268,22 @@ def _bias_correct_cube_vectorized(obs, hind, fcst, kind, chunk_rows=30):
     )
 
 
-def bias_correct_cube(obs, hind, fcst, kind="additive", window_days=None):
+def obs_on_hindcast_days(obs, hind):
+    """``obs`` restricted to the calendar days the hindcast covers.
+
+    Calibrates on the forecast season only, instead of whole calendar years
+    of observations (``obs_window="season"``). Whole years mix dry-season
+    days into the observed CDF, which pulls a rainy-season forecast low.
+    """
+    days = np.unique(hind["time"].values.astype("datetime64[D]"))
+    keep = np.isin(obs["time"].values.astype("datetime64[D]"), days)
+    if not keep.any():
+        raise ValueError("No observation days overlap the hindcast season")
+    return obs.isel(time=np.flatnonzero(keep))
+
+
+def bias_correct_cube(obs, hind, fcst, kind="additive", window_days=None,
+                      obs_window="calendar", wet_threshold=None):
     """QDM-correct a forecast cube against hindcast+observation cubes.
 
     ``obs`` is ``(time, lat, lon)``; ``hind`` and ``fcst`` are
@@ -269,6 +292,12 @@ def bias_correct_cube(obs, hind, fcst, kind="additive", window_days=None):
     Hindcast members are pooled into the model climatology. ``window_days``
     (half-width) restricts calibration to samples within +/- that many
     days-of-year of each forecast step; ``None`` pools the whole season.
+    ``obs_window="season"`` first keeps only the observations on the
+    hindcast's own days (:func:`obs_on_hindcast_days`); the default
+    ``"calendar"`` uses every observation passed in. ``wet_threshold`` is an
+    optional ``(lat, lon)`` array on the ``obs`` grid (see
+    :func:`agwise_data.wet_threshold.threshold_field`): hindcast and forecast
+    values below it are set to 0 before QDM.
     Returns a corrected cube shaped like the regridded ``fcst``.
 
     When ``window_days is None`` (the only mode used by the DSSAT export
@@ -277,8 +306,14 @@ def bias_correct_cube(obs, hind, fcst, kind="additive", window_days=None):
     loop is kept as-is for the windowed-calibration case, which isn't
     exercised in production and hasn't been validated against the fast path.
     """
+    if obs_window not in ("calendar", "season"):
+        raise ValueError("obs_window must be 'calendar' or 'season'")
+    if obs_window == "season":
+        obs = obs_on_hindcast_days(obs, hind)
     if window_days is None:
-        return _bias_correct_cube_vectorized(obs, hind, fcst, kind)
+        return _bias_correct_cube_vectorized(obs, hind, fcst, kind, wet_threshold=wet_threshold)
+    if wet_threshold is not None:
+        raise NotImplementedError("wet_threshold is only supported for whole-season QDM (window_days=None)")
 
     hind = _regrid_to(hind, obs)
     fcst = _regrid_to(fcst, obs)
